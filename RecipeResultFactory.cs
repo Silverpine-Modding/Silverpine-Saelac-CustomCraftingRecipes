@@ -2,7 +2,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 
 namespace SilverpineMods.CustomCraftingRecipes;
 
@@ -22,25 +21,42 @@ internal sealed class BatchResult : ResultData
 
 internal static class RecipeResultFactory
 {
-    internal static bool CanDuplicate(Item item) => item.GetType() == typeof(Item) &&
-        !item.GetItemComponents<ItemComponent>().Any(component =>
-            component.GetType().GetMethod(nameof(ItemComponent.OnAddedToInventory))?.DeclaringType != typeof(ItemComponent) ||
-            component.GetType().GetMethod(nameof(ItemComponent.OnRemovedFromInventory))?.DeclaringType != typeof(ItemComponent));
+    private static readonly Dictionary<Type, bool> passiveComponents = new();
 
-    internal static Item CreatePreview(string name, IReadOnlyList<Item> catalog, Func<string, Item> create, Inventory? destination)
+    internal static bool CanDuplicate(Item item)
     {
-        string baseName = name;
-        if (name.Contains('|'))
+        if (item.GetType() != typeof(Item)) return false;
+        foreach (var component in item.GetItemComponents<ItemComponent>())
         {
-            string[] parts = name.Split('|');
-            if (parts.Length != 2 || !Enum.TryParse(parts[0], true, out Quality quality) || !Enum.IsDefined(typeof(Quality), quality))
-                throw new InvalidDataException("Invalid result quality prefix.");
-            baseName = parts[1];
-            name = quality + "|" + baseName;
+            if (component == null) return false;
+            var type = component.GetType();
+            if (!passiveComponents.TryGetValue(type, out bool passive))
+            {
+                passive = type.GetMethod(nameof(ItemComponent.OnAddedToInventory), Type.EmptyTypes)?.DeclaringType == typeof(ItemComponent) &&
+                    type.GetMethod(nameof(ItemComponent.OnRemovedFromInventory), Type.EmptyTypes)?.DeclaringType == typeof(ItemComponent);
+                passiveComponents.Add(type, passive);
+            }
+            if (!passive) return false;
         }
-        if (!catalog.Any(item => item != null && string.Equals(item.name, baseName, StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidDataException($"Result item '{baseName}' is not loaded.");
+        return true;
+    }
+
+    private static string Resolve(string name, IReadOnlyList<Item> catalog)
+    {
+        if (!RecipeRules.TryResult(name, out string baseName, out string factoryName))
+            throw new InvalidDataException("Invalid result quality prefix or item name.");
+        for (int i = 0; i < catalog.Count; i++)
+            if (string.Equals(catalog[i]?.name, baseName, StringComparison.OrdinalIgnoreCase)) return factoryName;
+        throw new InvalidDataException($"Result item '{baseName}' is not loaded.");
+    }
+
+    internal static Item CreatePreview(string name, IReadOnlyList<Item> catalog, Func<string, Item> create, Inventory? destination) =>
+        CreateUnit(Resolve(name, catalog), create, destination);
+
+    private static Item CreateUnit(string name, Func<string, Item> create, Inventory? destination)
+    {
         Item item = create(name) ?? throw new InvalidDataException("The item factory returned no result.");
+        if (item.inventory != null) throw new InvalidDataException("The item factory returned an already owned item.");
         return CraftingResultPreview.Prepare(item, destination);
     }
 
@@ -49,18 +65,21 @@ internal static class RecipeResultFactory
     {
         try
         {
-            Item result = CreatePreview(recipe.ResultName, catalog, create, destination);
+            string factoryName = Resolve(recipe.ResultName, catalog);
+            Item result = CreateUnit(factoryName, create, destination);
             string text = string.IsNullOrWhiteSpace(recipe.Description)
                 ? $"Creates <color=\"yellow\">{result.GetFinalName()}</color>." : recipe.Description;
             if (recipe.ResultAmount > 1)
             {
                 // Pickup effects (e.g. gold converting itself to currency) cannot
                 // be undone if a later unit fails. Keep such outputs single-only.
-                if (!CanDuplicate(result))
-                    throw new InvalidDataException("Items with special inventory callbacks must use a result quantity of one.");
                 var units = new Item[recipe.ResultAmount];
-                units[0] = result;
-                for (int i = 1; i < units.Length; i++) units[i] = CreatePreview(recipe.ResultName, catalog, create, destination);
+                for (int i = 0; i < units.Length; i++)
+                {
+                    units[i] = i == 0 ? result : CreateUnit(factoryName, create, destination);
+                    if (!CanDuplicate(units[i]))
+                        throw new InvalidDataException("Items with special inventory callbacks must use a result quantity of one.");
+                }
                 return new BatchResult($"Yield: {units.Length} × {result.name}\n{text}", units, recipe.WorkMinutes, recipe);
             }
             return new BatchResult(text, new[] { result }, recipe.WorkMinutes, recipe);

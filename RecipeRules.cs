@@ -10,15 +10,33 @@ internal static class RecipeRules
     internal const int MaxQuantity = 999;
     internal const int MaxYield = 12;
 
-    internal static bool TryStation(string? text, out CraftingStation station) =>
-        Enum.TryParse(text?.Trim(), true, out station) &&
-        Enum.IsDefined(typeof(CraftingStation), station);
+    internal static bool TryStation(string? text, out CraftingStation station)
+    {
+        station = default;
+        // Enum.TryParse combines comma-separated names even for non-flags enums.
+        return text != null && !text.Contains(',') && Enum.TryParse(text.Trim(), true, out station) &&
+            Enum.IsDefined(typeof(CraftingStation), station);
+    }
+
+    internal static bool TryResult(string? text, out string name, out string factoryName)
+    {
+        name = factoryName = text?.Trim() ?? "";
+        int separator = name.IndexOf('|');
+        if (separator < 0) return name.Length != 0;
+        string prefix = name.Substring(0, separator);
+        name = name.Substring(separator + 1).Trim();
+        if (name.Length == 0 || name.Contains('|') || prefix.Contains(',') ||
+            !Enum.TryParse(prefix, true, out Quality quality) || !Enum.IsDefined(typeof(Quality), quality)) return false;
+        factoryName = quality + "|" + name;
+        return true;
+    }
 
     internal static List<string> Validate(RecipeDefinition recipe)
     {
         List<string> errors = new();
         if (string.IsNullOrWhiteSpace(recipe.id)) errors.Add("Recipe ID is required.");
         if (string.IsNullOrWhiteSpace(recipe.result)) errors.Add("A result item is required.");
+        else if (!TryResult(recipe.result, out _, out _)) errors.Add("Invalid result quality prefix or item name.");
         if (recipe.resultAmount < 1 || recipe.resultAmount > MaxYield)
             errors.Add($"Result quantity must be between 1 and {MaxYield}.");
         if (recipe.workMinutes < 1 || recipe.workMinutes > 1440)

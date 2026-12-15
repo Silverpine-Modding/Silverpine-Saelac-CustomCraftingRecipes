@@ -32,6 +32,13 @@ combination-item crafting are not changed.
 Requires Modding Tools 1.3.0 or newer. Newer ModTools versions also provide
 coordinated Escape handling for the editor's picker and unsaved-change prompt.
 
+## Maintenance update (1.7.1)
+
+The update improves recipe lookup and editor scrolling, preserves station
+restrictions when discarding edits, and rechecks inventory and skill access
+when recipes change during crafting. Existing packs and API v2 integrations
+need no format changes. See the [audit and verification notes](AUDIT.md).
+
 ## Recipe level requirements (1.7.0)
 
 In **Custom Recipe Editor → Add Skill Requirement**, enter a skill ID published

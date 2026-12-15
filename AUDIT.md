@@ -1,4 +1,70 @@
-# CustomCraftingRecipes audit — 2026-10-31
+# CustomCraftingRecipes audit — 1.7.1 (2026-12-15)
+
+Reviewed the full runtime plugin, the example skill bridge and the pack/test
+integration paths against Silverpine 1.7.3. The patch keeps crafting API v2,
+schemas 1–3 and the existing eight station types. It does not change prices,
+item artwork, installed pack content or save data.
+
+## Changes since 1.7.0
+
+- **Registry and packs:** build all station indexes and sorted recipe books
+  before publishing a reload. Hash ingredient counts without sorting or
+  formatting a string per query, then verify the exact names and quantities.
+  Reject ambiguous station/quality lists, missing pack identities and invalid
+  result syntax. A malformed recipe no longer reserves an ID. Migration
+  upgrades extended recipes and uses guarded, atomic initial writes.
+- **Editor:** discard restores the exact station list. New, duplicate, switch
+  and delete actions no longer leave a stale picker or append a recipe when
+  navigation fails. Pack IDs, not recipe IDs, check for occupied folders.
+  Saving retains selection and distinguishes a failed refresh from a failed
+  write. Only visible pack and recipe rows draw; validation is reused between
+  input events. Invalid quantities and unknown stations can be corrected.
+- **Gameplay:** the reload key uses the active player's update hook instead
+  of the bootstrap plugin object. Native capacity, cooking fire and access
+  checks refresh without rerolling results. Reloading a configured recipe
+  over a native preview cannot bypass its restrictions. Quantity menus
+  reuse valid previews and release cached items and books on close.
+- **Delivery and skills:** recheck configured ingredients and permissions
+  before delivery, including after reward modifiers. Validate every batch
+  unit, reject invalid bulk and foreign ownership, avoid full inventory
+  copies on small crafts, and constrain rollback to attempted removals.
+  Skip stocking the starter bench when no Joinery recipes are enabled.
+
+## Verification
+
+Release builds of the plugin/tests and SkillBridge: zero warnings or errors.
+The original suite passed 356 checks. The updated suite passed 384 standard
+checks plus three checks against isolated copies of the four installed packs:
+**387 checks total**, 80 enabled recipes and 85 station combinations. The
+installed Custom Item Loader accepted the three Workshop and six Foundry
+definitions. The asset verifier confirmed all 16 furniture names and prices.
+
+The same headless .NET 9 benchmark, 10,000 warmed lookups for the last of
+2,000 recipes, measured 20.8 ms before and 10.2–18.3 ms in two runs of the
+final build. Both loops allocated 0 bytes on the measuring thread. Timings vary;
+these are not Unity frame times or a gameplay speedup estimate.
+
+From the plugin project in a Silverpine development checkout:
+
+```powershell
+dotnet run --project Tests/RegressionTests.csproj -c Release -- --check-packs ../../BepInEx/config/CustomCraftingRecipes
+dotnet build Examples/SkillBridge/SkillBridge.csproj -c Release
+python Tools/verify_workshop_prices.py
+```
+
+Omit the optional `-- --check-packs ...` to run just the standard suite.
+The pack check copies JSON into a temporary fixture before initialization.
+Inventory tests use the game's actual types and insertion code, with removal
+and failure callbacks injected where Unity requires a live player.
+
+**Still requires a live Unity session:** check editor scrolling, picker and
+discard across differently restricted packs; use F6 following the main menu
+and a scene change; verify cooking fire, capacity changes and skill locks on
+open menus; try an interrupted timed craft, a seed bag and a bonus batch.
+Confirm placed furniture interactions and the metalworking radial menu. No
+live gameplay or Unity profiler measurements are claimed here.
+
+# Previous audit — 2026-10-31
 
 Scope: all plugin source, recipe pack storage and compilation, Recipe Editor,
 CustomCrafting overlay, Cooking/Alchemy integration, inventory delivery, and

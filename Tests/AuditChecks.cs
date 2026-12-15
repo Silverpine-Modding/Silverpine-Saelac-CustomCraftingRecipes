@@ -170,9 +170,13 @@ static class AuditChecks
             counts = new(StringComparer.OrdinalIgnoreCase) { ["item 1999"] = 1 };
             RecipeRegistry.TryFindRecipe(CraftingStation.CustomCrafting, counts, out _);
             var timer = Stopwatch.StartNew();
+            long before = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < 10000; i++)
                 if (!RecipeRegistry.TryFindRecipe(CraftingStation.CustomCrafting, counts, out _)) throw new Exception("Indexed lookup failed");
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             timer.Stop();
+            Console.WriteLine($"BENCHMARK: allocated {allocated:N0} bytes for 10,000 indexed lookups after warm-up.");
+            check(allocated < 1024, "ordinary recipe lookups allocate no per-query signature or collection");
             Console.WriteLine($"BENCHMARK: 10,000 indexed lookups among 2,000 recipes: {timer.Elapsed.TotalMilliseconds:F1} ms (headless .NET, not Unity frame timing).");
             var linear = pack.recipes.Select(r => new CompiledRecipe(r.id, RecipeRules.Counts(r), new() { CraftingStation.CustomCrafting }, r.result, r.workMinutes, r.description)).ToList();
             timer.Restart();

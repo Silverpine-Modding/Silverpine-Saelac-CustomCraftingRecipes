@@ -13,7 +13,7 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
     private static QuantityCraftingUI? instance;
     private readonly List<IngredientSelection> selections = new();
     private readonly Dictionary<string, int> available = new(StringComparer.OrdinalIgnoreCase);
-    private Dictionary<string, int> counts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> counts = new(StringComparer.OrdinalIgnoreCase);
     private CraftingUIData? craftingData;
     private CraftingStation station;
     private Player? player;
@@ -23,7 +23,7 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
     private List<Item> ingredients = new();
     private Vector2 pickerScroll, ingredientScroll, resultScroll;
     private string pickerSearch = "";
-    private int pickerSlot = -1, registryRevision = -1, catalogRevision = -1;
+    private int pickerSlot = -1, registryRevision = -1, catalogRevision = -1, previewCatalog = -1;
     private bool open, dirty, inventoryDirty, ownsInputBlock;
     private bool canCraft, lastAllowEncumbered;
     private int lastMaxBulk, lastMaxItems;
@@ -45,7 +45,7 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
     internal static void Open(CraftingUIData data, CraftingStation station = CraftingStation.CustomCrafting)
     {
         Player current = Player.Instance;
-        if (current == null || current.worldInventory == null) return;
+        if (current == null || current.worldInventory?.inventory == null) return;
         if (instance == null)
         {
             GameObject root = new("Quantity Custom Crafting UI");
@@ -77,7 +77,7 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
     private void Update()
     {
         if (!open) return;
-        if (player == null || Player.Instance != player || player.worldInventory.inventory != inventory)
+        if (player == null || Player.Instance != player || player.worldInventory == null || player.worldInventory.inventory != inventory)
         { Close(); return; }
         KeyCode closeKey = SettingsUI.Instance != null ? SettingsUI.Instance.closeMenuKeyCode : KeyCode.Escape;
         if (Input.GetKeyDown(closeKey) || Input.GetKeyDown(KeyCode.Escape))
@@ -105,7 +105,7 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
         {
             available.Clear();
             foreach (Item item in inventory!.items)
-                if (item != null)
+                if (!string.IsNullOrWhiteSpace(item?.name))
                 { available.TryGetValue(item.name, out int count); available[item.name] = count + 1; }
             inventoryDirty = false;
             dirty = true;
@@ -113,12 +113,25 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
         if (!dirty) { RefreshAccess(false); return; }
         dirty = false;
         pickerDirty = true;
-        counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        counts.Clear();
         foreach (IngredientSelection selection in selections)
             if (selection.Quantity > 0 && selection.ItemName.Length > 0) counts[selection.ItemName] = selection.Quantity;
-        RecipeRegistry.TryGetConfiguredResult(station, counts, out result);
-        resultName = result.resultItem != null ? result.resultItem.GetFinalName() : "";
-        ingredients = CraftTransaction.Select(inventory!, counts);
+        if (!RecipeRegistry.TryFindRecipe(station, counts, out var match))
+        {
+            result = ResultData.None;
+            resultName = "";
+            ingredients.Clear();
+        }
+        else
+        {
+            if (result is not BatchResult previous || previous.Recipe != match || previewCatalog != catalogRevision)
+            {
+                previewCatalog = catalogRevision;
+                result = RecipeRegistry.BuildResult(match!);
+                resultName = result.resultItem != null ? result.resultItem.GetFinalName() : "";
+            }
+            ingredients = CraftTransaction.Select(inventory!, counts);
+        }
         craftError = "";
         canCraft = result.resultItem != null && CraftTransaction.CanComplete(inventory!, ingredients, BatchResult.Units(result), out craftError);
         RefreshAccess(true);
@@ -175,7 +188,7 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
         ingredientScroll = GUILayout.BeginScrollView(ingredientScroll, GUILayout.Height(550));
         for (int i = 0; i < selections.Count; i++) DrawIngredientRow(i, selections[i]);
         GUILayout.EndScrollView();
-        Refresh();
+        if (dirty || inventoryDirty) Refresh();
         resultScroll = GUILayout.BeginScrollView(resultScroll, GUILayout.Height(180));
         if (result.resultItem != null) GUILayout.Label("Result: " + resultName, resultStyle);
         else GUILayout.Label(counts.Count == 0 ? "Select ingredients to find a recipe." :
@@ -204,7 +217,7 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
         GUILayout.Label($"Slot {index + 1}", GUILayout.Width(85));
         GUILayout.Label(selection.ItemName.Length == 0 ? "Empty" : selection.ItemName, GUILayout.MinWidth(360));
         if (GUILayout.Button("Choose", GUILayout.Width(100)))
-        { pickerSlot = index; pickerSearch = ""; pickerScroll = Vector2.zero; pickerDirty = true; }
+        { pickerSlot = index; pickerSearch = ""; pickerScroll = Vector2.zero; pickerDirty = true; GUIUtility.ExitGUI(); }
         GUI.enabled = selection.ItemName.Length > 0;
         if (GUILayout.Button("Clear", GUILayout.Width(85))) { selection.ItemName = ""; selection.Quantity = 0; dirty = true; }
         GUI.enabled = selection.Quantity > 1;
@@ -227,6 +240,7 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
         if (pickerDirty || cachedPickerSearch != pickerSearch)
         {
             pickerDirty = false;
+            if (cachedPickerSearch != pickerSearch) pickerScroll = Vector2.zero;
             cachedPickerSearch = pickerSearch;
             HashSet<string> selected = selections.Where((s, i) => i != pickerSlot).Select(s => s.ItemName).ToHashSet(StringComparer.OrdinalIgnoreCase);
             pickerItems = ItemCatalog.Items.Where(item => available.ContainsKey(item.name) &&
@@ -234,8 +248,9 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
                 item.name.IndexOf(pickerSearch, StringComparison.OrdinalIgnoreCase) >= 0).ToList();
         }
         GUILayout.Label($"{pickerItems.Count} available ingredient type(s)");
-        Item? chosen = VirtualItemList.Draw(pickerItems, ref pickerScroll, item => $"{item.name}  •  Available: {available[item.name]}");
-        if (chosen == null) return;
+        Item? chosen = VirtualItemList.Draw(pickerItems, ref pickerScroll, item =>
+            $"{item.name}  •  Available: {(item.name != null && available.TryGetValue(item.name, out int n) ? n : 0)}");
+        if (chosen == null || chosen.name == null || !available.ContainsKey(chosen.name)) return;
         selections[pickerSlot].ItemName = chosen.name;
         selections[pickerSlot].Quantity = 1;
         pickerSlot = -1;
@@ -288,6 +303,11 @@ internal sealed class QuantityCraftingUI : MonoBehaviour
         craftingData = null;
         result = ResultData.None;
         ingredients.Clear();
+        selections.Clear();
+        counts.Clear();
+        available.Clear();
+        pickerItems.Clear();
+        bookEntries.Clear();
         bookLocks.Clear();
         pickerSlot = -1;
     }

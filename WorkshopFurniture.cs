@@ -64,7 +64,8 @@ internal static class WorkshopFurniture
     // never mutate its shared item templates or replace native furniture rolls.
     private static void OfferStarterBench(PredefinedLootTableType predefinedLootTableType, List<Item> __result)
     {
-        if (prefabs.Count == 0 || predefinedLootTableType != PredefinedLootTableType.Aldric || __result.Exists(IsStarter)) return;
+        if (prefabs.Count == 0 || predefinedLootTableType != PredefinedLootTableType.Aldric ||
+            !RecipeRegistry.HasStation(CraftingStation.Joinery) || __result == null || __result.Exists(IsStarter)) return;
         var item = ItemLibrary.Items.Find(IsStarter);
         if (item != null && UnityEngine.Random.value < 0.25f)
             __result.Add(item.DeepClone());

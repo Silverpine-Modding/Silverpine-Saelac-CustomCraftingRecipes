@@ -45,12 +45,7 @@ internal static class ItemCatalog
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
         string trimmed = name.Trim();
-        if (allowQuality && trimmed.Contains('|'))
-        {
-            string[] parts = trimmed.Split('|');
-            if (parts.Length != 2 || !Enum.TryParse(parts[0], true, out Quality quality) || !Enum.IsDefined(typeof(Quality), quality)) return false;
-            trimmed = parts[1];
-        }
+        if (trimmed.Contains('|') && (!allowQuality || !RecipeRules.TryResult(trimmed, out trimmed, out _))) return false;
         return byName.ContainsKey(trimmed);
     }
 }

@@ -23,6 +23,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
     }
 
     private static RecipeEditorUI? instance;
+    private static readonly CraftingStation[] Stations = (CraftingStation[])Enum.GetValues(typeof(CraftingStation));
 
     private readonly List<RecipePackDocument> documents = new();
     private RecipePackDocument? document;
@@ -45,6 +46,12 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
     private string cachedSearch = "";
     private bool cachedCustomOnly;
     private int cachedCatalogRevision = -1;
+    private int validationRevision = -1;
+    private string? validationText;
+    private readonly HashSet<CraftingStation> selectedStations = new();
+    private readonly List<string> unknownStations = new();
+    private long ingredientTotal;
+    private int distinctIngredients;
 
     internal static void Open(ModToolSession session)
     {
@@ -117,7 +124,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
             Action next = pendingChange!;
             if (document != null && savedSnapshot.Length > 0)
             {
-                var original = JsonConvert.DeserializeObject<RecipePackDefinition>(savedSnapshot)!;
+                var original = RecipeRegistry.ParsePack(savedSnapshot);
                 int index = documents.IndexOf(document);
                 if (index >= 0) documents[index] = new RecipePackDocument(document.Path, original, document.SourceText);
             }
@@ -136,6 +143,9 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         if (!open)
             return;
 
+        // Layout and repaint are the frequent read-only events. Rebuild only
+        // after input (including button edits), navigation or catalog changes.
+        if (Event.current.type is not (EventType.Layout or EventType.Repaint)) validationText = null;
         using ModGuiScope scope = ModGui.BeginScaled(DesignWidth, DesignHeight);
         GUI.enabled = true;
         GUI.color = Color.white;
@@ -191,36 +201,28 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         if (GUILayout.Button("New Pack"))
             { RequestChange(CreatePack); GUIUtility.ExitGUI(); }
 
-        packScroll = GUILayout.BeginScrollView(packScroll);
-        foreach (RecipePackDocument candidate in documents)
+        int packIndex = VirtualItemList.DrawRows(documents.Count, ref packScroll, index =>
         {
-            string label = string.IsNullOrWhiteSpace(candidate.Pack.displayName)
-                ? candidate.Pack.packId
-                : candidate.Pack.displayName;
-            if (!candidate.Pack.enabled)
-                label += " (disabled)";
-            Color old = GUI.backgroundColor;
-            if (ReferenceEquals(candidate, document))
-                GUI.backgroundColor = new Color(0.55f, 0.75f, 0.92f);
-            if (GUILayout.Button(label, GUILayout.MinHeight(44)))
-            {
-                if (!ReferenceEquals(candidate, document))
-                    RequestChange(() => SelectDocument(documents.FirstOrDefault(value => value.Path == candidate.Path) ?? candidate));
-                GUIUtility.ExitGUI();
-            }
-            GUI.backgroundColor = old;
+            var pack = documents[index].Pack;
+            string label = string.IsNullOrWhiteSpace(pack.displayName) ? pack.packId : pack.displayName;
+            return pack.enabled ? label : label + " (disabled)";
+        }, document == null ? -1 : documents.IndexOf(document));
+        if (packIndex >= 0 && documents[packIndex] != document)
+        {
+            var candidate = documents[packIndex];
+            RequestChange(() => SelectDocument(candidate));
+            GUIUtility.ExitGUI();
         }
-        GUILayout.EndScrollView();
 
         if (document != null)
         {
             GUILayout.BeginHorizontal();
             GUI.enabled = !document.Pack.enabled;
             if (GUILayout.Button("Enable Pack"))
-                SetPackEnabled(true);
+                { SetPackEnabled(true); GUIUtility.ExitGUI(); }
             GUI.enabled = document.Pack.enabled;
             if (GUILayout.Button("Disable Pack"))
-                SetPackEnabled(false);
+                { SetPackEnabled(false); GUIUtility.ExitGUI(); }
             GUI.enabled = true;
             GUILayout.EndHorizontal();
 
@@ -250,44 +252,26 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         GUILayout.Label("Recipes");
         GUI.enabled = document != null;
         if (GUILayout.Button("New Recipe"))
-            CreateRecipe();
+            { CreateRecipe(); GUIUtility.ExitGUI(); }
 
-        recipeScroll = GUILayout.BeginScrollView(recipeScroll);
-        if (document?.Pack.recipes != null)
+        var rows = document?.Pack.recipes;
+        int clicked = VirtualItemList.DrawRows(rows?.Count ?? 0, ref recipeScroll, index =>
         {
-            for (int index = 0;
-                 index < document.Pack.recipes.Count;
-                 index++)
-            {
-                RecipeDefinition recipe = document.Pack.recipes[index] ??= new RecipeDefinition { enabled = false };
-                string name = string.IsNullOrWhiteSpace(recipe.id)
-                    ? $"Recipe {index + 1}"
-                    : recipe.id;
-                if (!recipe.enabled)
-                    name += " (disabled)";
-                string stations = recipe.stations == null
-                    ? ""
-                    : string.Join(", ", recipe.stations);
-                Color old = GUI.backgroundColor;
-                if (index == selectedRecipe)
-                    GUI.backgroundColor = new Color(0.55f, 0.75f, 0.92f);
-                if (GUILayout.Button(
-                        string.IsNullOrWhiteSpace(stations)
-                            ? name
-                            : name + "\n" + stations,
-                        GUILayout.MinHeight(48)))
-                    SelectRecipe(index);
-                GUI.backgroundColor = old;
-            }
-        }
-        GUILayout.EndScrollView();
+            var recipe = rows![index];
+            if (recipe == null) return $"Recipe {index + 1} (invalid entry)";
+            string name = string.IsNullOrWhiteSpace(recipe.id) ? $"Recipe {index + 1}" : recipe.id;
+            if (!recipe.enabled) name += " (disabled)";
+            return recipe.stations?.Count > 0 ? name + "\n" + string.Join(", ", recipe.stations) : name;
+        }, selectedRecipe);
+        if (clicked >= 0) { SelectRecipe(clicked); GUIUtility.ExitGUI(); }
 
         GUI.enabled = CurrentRecipe != null;
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("Duplicate"))
-            DuplicateRecipe();
+            { DuplicateRecipe(); GUIUtility.ExitGUI(); }
+        GUI.enabled = selectedRecipe >= 0 && rows != null && selectedRecipe < rows.Count;
         if (GUILayout.Button("Delete"))
-            DeleteRecipe();
+            { DeleteRecipe(); GUIUtility.ExitGUI(); }
         GUILayout.EndHorizontal();
         GUI.enabled = true;
         GUILayout.EndVertical();
@@ -317,16 +301,27 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         GUILayout.Space(8);
         DrawSkillRequirements(recipe);
         GUILayout.Label("Crafting stations");
-        long ingredientTotal = IngredientTotal(recipe);
-        int distinctIngredients = DistinctIngredientCount(recipe);
         recipe.stations ??= new List<string>();
-        foreach (CraftingStation station in Enum.GetValues(
-                     typeof(CraftingStation)))
+        if (validationText == null || validationRevision != ItemCatalog.Revision)
+        {
+            ingredientTotal = IngredientTotal(recipe);
+            distinctIngredients = DistinctIngredientCount(recipe);
+            selectedStations.Clear();
+            unknownStations.Clear();
+            foreach (string value in recipe.stations)
+                if (RecipeRules.TryStation(value, out var station)) selectedStations.Add(station);
+                else unknownStations.Add(value ?? "");
+        }
+        if (unknownStations.Count > 0 && GUILayout.Button("Remove unknown stations: " + string.Join(", ", unknownStations)))
+        {
+            recipe.stations.RemoveAll(value => !RecipeRules.TryStation(value, out _));
+            GUIUtility.ExitGUI();
+        }
+        foreach (CraftingStation station in Stations)
         {
             string stationName = station.ToString();
-            bool selected = recipe.stations.Any(value =>
-                string.Equals(value?.Trim(), stationName, StringComparison.OrdinalIgnoreCase));
-            bool fits = ingredientTotal <= int.MaxValue && station.Fits(distinctIngredients, (int)ingredientTotal);
+            bool selected = selectedStations.Contains(station);
+            bool fits = distinctIngredients == 0 || (ingredientTotal <= int.MaxValue && station.Fits(distinctIngredients, (int)ingredientTotal));
             GUI.enabled = fits || selected;
             bool next = GUILayout.Toggle(
                 selected,
@@ -339,7 +334,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
             else if (!next && selected)
             {
                 recipe.stations.RemoveAll(value =>
-                    string.Equals(value?.Trim(), stationName, StringComparison.OrdinalIgnoreCase));
+                    RecipeRules.TryStation(value, out var parsed) && parsed == station);
             }
             if (!fits)
             {
@@ -355,7 +350,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
 
         GUILayout.Space(8);
         GUILayout.Label(
-            $"Ingredients ({DistinctIngredientCount(recipe)}/{CraftingStation.CustomCrafting.Capacity()} types, " +
+            $"Ingredients ({distinctIngredients}/{CraftingStation.CustomCrafting.Capacity()} types, " +
             $"{ingredientTotal} total items)");
         recipe.ingredients ??= new List<IngredientDefinition>();
         int removeIndex = -1;
@@ -372,25 +367,25 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
             GUILayout.Label("Qty", GUILayout.Width(30));
             GUI.enabled = ingredient.amount > 1;
             if (GUILayout.Button("-", GUILayout.Width(30)))
-                ingredient.amount--;
-            GUI.enabled = ingredient.amount < 999;
+                ingredient.amount = Math.Min(RecipeRules.MaxQuantity, ingredient.amount - 1);
+            GUI.enabled = ingredient.amount < RecipeRules.MaxQuantity;
             if (GUILayout.Button("+", GUILayout.Width(30)))
-                ingredient.amount++;
+                ingredient.amount = Math.Max(1, ingredient.amount + 1);
             GUI.enabled = true;
             GUILayout.Label(
-                Math.Max(1, ingredient.amount).ToString(),
-                GUILayout.Width(25));
+                ingredient.amount.ToString(),
+                GUILayout.MinWidth(30));
             if (GUILayout.Button("Remove", GUILayout.Width(72)))
                 removeIndex = index;
             GUILayout.EndHorizontal();
             // Invalid imported quantities stay visible until explicitly corrected.
         }
         if (removeIndex >= 0)
-            recipe.ingredients.RemoveAt(removeIndex);
+            { recipe.ingredients.RemoveAt(removeIndex); GUIUtility.ExitGUI(); }
         GUI.enabled = recipe.ingredients.Count <
                       CraftingStation.CustomCrafting.Capacity();
         if (GUILayout.Button("Add Ingredient", GUILayout.Width(180)))
-            recipe.ingredients.Add(new IngredientDefinition());
+            { recipe.ingredients.Add(new IngredientDefinition()); GUIUtility.ExitGUI(); }
         GUI.enabled = true;
 
         GUILayout.Space(8);
@@ -429,14 +424,16 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
             GUILayout.MinHeight(100));
 
         GUILayout.Space(10);
-        List<string> problems = ValidateRecipe(recipe);
-        if (!int.TryParse(workMinutesText, out _)) problems.Add("Work time must be a whole number.");
-        GUILayout.Label(
-            problems.Count == 0
-                ? "Recipe is valid."
-                : "Fix before enabling/saving:\n• " +
-                  string.Join("\n• ", problems),
-            GUI.skin.box);
+        if (validationText == null || validationRevision != ItemCatalog.Revision || GUI.changed)
+        {
+            List<string> problems = ValidateRecipe(recipe);
+            if (!int.TryParse(workMinutesText, out _)) problems.Add("Work time must be a whole number.");
+            validationText = problems.Count == 0 ? "Recipe is valid." : "Fix before enabling/saving:\n• " + string.Join("\n• ", problems);
+            validationRevision = ItemCatalog.Revision;
+        }
+        GUILayout.Label(validationText, GUI.skin.box);
+        // Counts and station toggles above precede the ingredient controls.
+        if (GUI.changed || Event.current.type == EventType.Used) validationText = null;
         GUILayout.EndScrollView();
         GUILayout.EndVertical();
     }
@@ -453,7 +450,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         GUILayout.Label(
             "Custom Item Loader entries come from the live ItemLibrary.");
         if (GUILayout.Button("Cancel", GUILayout.Width(90)))
-            ClosePicker();
+            { ClosePicker(); GUIUtility.ExitGUI(); }
         GUILayout.EndHorizontal();
 
         GUILayout.BeginHorizontal();
@@ -470,11 +467,12 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         if (cachedCatalogRevision != ItemCatalog.Revision || cachedSearch != itemSearch || cachedCustomOnly != customItemsOnly)
         {
             cachedCatalogRevision = ItemCatalog.Revision;
+            pickerScroll = Vector2.zero;
             cachedSearch = itemSearch;
             cachedCustomOnly = customItemsOnly;
             pickerItems = ItemCatalog.Items
             .Where(item =>
-                (!customItemsOnly || IsCustomItem(item)) &&
+                (!customItemsOnly || ItemCatalog.IsCustom(item)) &&
                 (string.IsNullOrWhiteSpace(itemSearch) ||
                  item.name.IndexOf(
                      itemSearch,
@@ -485,7 +483,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
 
         GUILayout.Label($"{items.Count} matching item(s)");
         Item? chosen = VirtualItemList.Draw(items, ref pickerScroll,
-            item => (IsCustomItem(item) ? "[Custom] " : "[Native] ") + item.name + "  •  " + item.itemCategory);
+            item => (ItemCatalog.IsCustom(item) ? "[Custom] " : "[Native] ") + item.name + "  •  " + item.itemCategory);
         if (chosen != null) { ChooseItem(chosen.name); GUIUtility.ExitGUI(); }
         GUILayout.EndVertical();
     }
@@ -503,6 +501,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         }
         documents.Clear();
         documents.AddRange(loaded);
+        ClosePicker();
         RecipePackDocument? restored = documents.FirstOrDefault(value =>
             value.Path.Equals(
                 previousPath,
@@ -526,7 +525,8 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         document.Pack.recipes ??= new List<RecipeDefinition>();
         savedSnapshot = Snapshot();
         selectedRecipe = document.Pack.recipes.Count == 0 ? -1 : 0;
-        pickerTarget = PickerTarget.None;
+        ClosePicker();
+        recipeScroll = detailsScroll = Vector2.zero;
         SyncSelectedFields();
         status = "Loaded " + value.Pack.displayName + ".";
     }
@@ -543,10 +543,10 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
                 NewRecipe("new-recipe-1")
             }
         };
-        document = new RecipePackDocument("", pack);
-        selectedRecipe = 0;
-        SyncSelectedFields();
-        documents.Add(document);
+        var created = new RecipePackDocument("", pack);
+        documents.Add(created);
+        SelectDocument(created);
+        packScroll.y = documents.Count * VirtualItemList.EditorRowHeight;
         savedSnapshot = "";
         status = "New pack created. Save it to create its .recipe.pack folder.";
     }
@@ -568,23 +568,13 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
                     throw new InvalidDataException(string.Join(" ", problems));
             }
 
-            RecipeRegistry.SavePack(document);
-            string savedPath = document.Path;
-            string selectedId = CurrentRecipe?.id ?? "";
-            documents.Clear();
-            documents.AddRange(RecipeRegistry.LoadEditablePacks());
-            RecipePackDocument? saved = documents.FirstOrDefault(value =>
-                value.Path.Equals(
-                    savedPath,
-                    StringComparison.OrdinalIgnoreCase));
-            if (saved != null)
-            {
-                SelectDocument(saved);
-                int restored = saved.Pack.recipes.FindIndex(recipe => recipe?.id == selectedId);
-                if (restored >= 0) { selectedRecipe = restored; SyncSelectedFields(); }
-            }
-            status = $"Saved {Path.GetFileName(Path.GetDirectoryName(savedPath))} " +
-                     "and reloaded all recipe packs.";
+            bool refreshed = RecipeRegistry.SavePack(document);
+            // The store updates Path and SourceText in place. Keep the current draft
+            // and selection; re-reading every pack here can discard unrelated edits.
+            savedSnapshot = Snapshot();
+            SyncSelectedFields();
+            status = $"Saved {Path.GetFileName(Path.GetDirectoryName(document.Path))}" +
+                (refreshed ? " and reloaded all recipe packs." : ". Reload failed; the previous recipes remain active. Check the log and retry F6.");
             return true;
         }
         catch (Exception exception)
@@ -606,9 +596,6 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
             document.Pack.enabled = previous;
             return;
         }
-        status = enabled
-            ? "Pack enabled and recipes reloaded."
-            : "Pack disabled and its recipes were unloaded.";
     }
 
     private List<string> ValidatePack(RecipePackDefinition pack)
@@ -690,7 +677,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
 
     private void CreateRecipe()
     {
-        if (document == null)
+        if (document == null || !CanLeaveRecipe())
             return;
         document.Pack.recipes ??= new List<RecipeDefinition>();
         int suffix = 1;
@@ -702,9 +689,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         {
             id = "new-recipe-" + suffix++;
         }
-        while (ids.Contains(id) ||
-            Directory.Exists(Path.Combine(RecipeRegistry.DefinitionDirectory, RecipePackStore.FolderName(id))) ||
-            File.Exists(Path.Combine(RecipeRegistry.DefinitionDirectory, RecipePackStore.FolderName(id))));
+        while (ids.Contains(id));
         document.Pack.recipes.Add(NewRecipe(id));
         SelectRecipe(document.Pack.recipes.Count - 1);
         status = "New recipe added to the pack draft.";
@@ -748,9 +733,10 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         {
             rows!.RemoveAt(remove);
             if (rows.Count == 0) recipe.skillRequirements = null;
+            GUIUtility.ExitGUI();
         }
         if (GUILayout.Button("Add Skill Requirement", GUILayout.Width(190)))
-            (recipe.skillRequirements ??= new()).Add(new SkillRequirementDefinition { minLevel = 1 });
+            { (recipe.skillRequirements ??= new()).Add(new SkillRequirementDefinition { minLevel = 1 }); GUIUtility.ExitGUI(); }
         if (recipe.skillRequirements?.Count > 0)
             GUILayout.Label("Use the ID supplied by your skills mod. A missing skill provider keeps this recipe locked.");
     }
@@ -758,7 +744,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
     private void DuplicateRecipe()
     {
         RecipeDefinition? source = CurrentRecipe;
-        if (source == null || document == null)
+        if (source == null || document == null || !CanLeaveRecipe())
             return;
         RecipeDefinition copy = new()
         {
@@ -787,8 +773,10 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
 
     private void DeleteRecipe()
     {
-        if (CurrentRecipe == null || document == null)
+        if (document == null || selectedRecipe < 0 || selectedRecipe >= document.Pack.recipes.Count)
             return;
+        ClosePicker();
+        detailsScroll = Vector2.zero;
         document.Pack.recipes.RemoveAt(selectedRecipe);
         selectedRecipe = Math.Min(
             selectedRecipe,
@@ -797,11 +785,18 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         status = "Recipe removed from the draft. Save to apply.";
     }
 
+    private bool CanLeaveRecipe()
+    {
+        if (CurrentRecipe == null || int.TryParse(workMinutesText, out _)) return true;
+        status = "Enter a valid work time before changing recipes.";
+        return false;
+    }
+
     private void SelectRecipe(int index)
     {
-        if (CurrentRecipe != null && !int.TryParse(workMinutesText, out _))
-        { status = "Enter a valid work time before changing recipes."; return; }
+        if (!CanLeaveRecipe()) return;
         selectedRecipe = index;
+        if (index == document!.Pack.recipes.Count - 1) recipeScroll.y = index * VirtualItemList.EditorRowHeight;
         ClosePicker();
         detailsScroll = Vector2.zero;
         SyncSelectedFields();
@@ -809,6 +804,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
 
     private void SyncSelectedFields()
     {
+        validationText = null;
         workMinutesText = CurrentRecipe?.workMinutes.ToString() ?? "10";
     }
 
@@ -823,7 +819,9 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         {
             id = "my.recipe.pack" + suffix++;
         }
-        while (ids.Contains(id));
+        while (ids.Contains(id) ||
+            Directory.Exists(Path.Combine(RecipeRegistry.DefinitionDirectory, RecipePackStore.FolderName(id))) ||
+            File.Exists(Path.Combine(RecipeRegistry.DefinitionDirectory, RecipePackStore.FolderName(id))));
         return id;
     }
 
@@ -834,6 +832,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         itemSearch = "";
         customItemsOnly = false;
         pickerScroll = Vector2.zero;
+        GUIUtility.ExitGUI();
     }
 
     private void ClosePicker()
@@ -844,6 +843,7 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
 
     private void ChooseItem(string name)
     {
+        validationText = null;
         RecipeDefinition? recipe = CurrentRecipe;
         if (recipe == null)
             return;
@@ -855,29 +855,25 @@ internal sealed class RecipeEditorUI : ModToolBehaviour
         ClosePicker();
     }
 
-    private static bool IsCustomItem(Item item) =>
-        item.spriteName?.StartsWith(
-            "custom:",
-            StringComparison.OrdinalIgnoreCase) == true;
-
     private static int CountCustomItems() => ItemCatalog.CustomCount;
 
     private void SessionClosed()
     {
         open = false;
         pendingChange = null;
-        pickerTarget = PickerTarget.None;
+        ClosePicker();
         document = null;
         documents.Clear();
+        pickerItems.Clear();
+        unknownStations.Clear();
+        validationText = null;
+        cachedCatalogRevision = -1;
+        savedSnapshot = "";
     }
 
     private void Close()
     {
-        open = false;
-        pendingChange = null;
-        pickerTarget = PickerTarget.None;
-        document = null;
-        documents.Clear();
+        SessionClosed();
         gameObject.SetActive(false);
         ReleaseSession();
     }

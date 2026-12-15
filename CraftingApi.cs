@@ -30,8 +30,7 @@ public sealed class CraftContext
         BaseQuantity = quantity; WorkMinutes = result.workMinutes;
         SupportsQuality = item.GetItemComponent<IQualityItemComponent>() != null;
         SupportsDurability = item.GetItemComponent<ItemComponent_Durability>() != null;
-        Ingredients = new ReadOnlyDictionary<string,int>(inputs.GroupBy(i => i.name, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase));
+        Ingredients = new ReadOnlyDictionary<string,int>(RecipeRegistry.CountItems(inputs));
     }
 }
 
@@ -109,7 +108,7 @@ public static partial class CraftingApi
         Func<Item,Item>? clone = null, Action<Item>? remove = null, Func<Item,bool>? add = null)
     {
         units = BatchResult.Units(result);
-        string? denied = LockReason(player, station, result);
+        string? denied = CraftExecution.SelectionError(station, result, ingredients) ?? LockReason(player, station, result);
         if (denied != null) { error = denied; return false; }
         var hooks = registrations;
         if (hooks.Length == 0) return CraftTransaction.TryComplete(inventory, ingredients, units, out error, remove, add);
@@ -131,8 +130,14 @@ public static partial class CraftingApi
             var expanded = new List<Item>(units.Count + extras);
             try
             {
-                foreach (Item unit in units) expanded.Add(stats ? clone(unit) : unit);
-                for (int i = 0; i < extras; ++i) expanded.Add(clone(units[0]));
+                for (int i = 0; i < units.Count + extras; i++)
+                {
+                    if (!stats && i < units.Count) { expanded.Add(units[i]); continue; }
+                    Item copy = clone(i < units.Count ? units[i] : units[0]);
+                    if (copy == null || units.Contains(copy) || (extras > 0 && !RecipeResultFactory.CanDuplicate(copy)))
+                        throw new InvalidOperationException("The result could not be cloned safely.");
+                    expanded.Add(copy);
+                }
                 // Never mutate preview or catalog objects. Validate the full batch before touching inventory.
                 if (!CraftTransaction.CanComplete(inventory, ingredients, expanded, out error)) return false;
                 if (stats) foreach (Item item in expanded) ApplyStats(item,bonus);
@@ -145,11 +150,18 @@ public static partial class CraftingApi
                 return false;
             }
         }
+        // Modifier callbacks may reload packs, change a level or mutate an input.
+        if (hooks.Any(h => h.Modify != null))
+        {
+            denied = CraftExecution.SelectionError(station, result, ingredients) ?? LockReason(player, station, result);
+            if (denied != null) { error = denied; return false; }
+        }
         if (!CraftTransaction.TryComplete(inventory, ingredients, units, out error, remove, add)) return false;
-        var receipt = new CraftReceipt(ctx,units);
+        CraftReceipt? receipt = null;
         foreach (var hook in hooks)
         {
-            try { hook.Completed?.Invoke(receipt); }
+            if (hook.Completed == null) continue;
+            try { hook.Completed(receipt ??= new CraftReceipt(ctx,units)); }
             catch (Exception ex) { Plugin.Log?.LogError($"Craft was delivered; observer '{hook.Id}' failed: {ex}"); }
         }
         return true;
@@ -159,7 +171,7 @@ public static partial class CraftingApi
     {
         if (bonus.QualitySteps > 0)
             foreach (var quality in item.GetItemComponents<IQualityItemComponent>())
-                quality.Quality = (Quality)Math.Min((int)Quality.Legendary,(int)quality.Quality + bonus.QualitySteps);
+                quality.Quality = (Quality)Math.Clamp((long)quality.Quality + bonus.QualitySteps, (long)Quality.Normal, (long)Quality.Legendary);
         if (bonus.DurabilityPercent > 0 && item.GetItemComponent<ItemComponent_Durability>() is { } d)
         {
             double factor = 1.0 + bonus.DurabilityPercent/100.0;

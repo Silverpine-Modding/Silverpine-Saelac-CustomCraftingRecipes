@@ -57,6 +57,8 @@ WorkshopChecks.Run(Check);
 FoundryChecks.Run(Check);
 SkillsChecks.Run(Check);
 RecipeAccessChecks.Run(Check);
+FollowupAuditChecks.Run(Check);
+if (args.Length == 2 && args[0] == "--check-packs") FollowupAuditChecks.CheckInstalledPacks(args[1], Check);
 Console.WriteLine($"{passed} regression checks passed.");
 
 sealed class ObservedItem : Item

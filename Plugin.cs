@@ -27,11 +27,11 @@ public sealed class Plugin : BaseUnityPlugin
     public const string PluginGuid =
         "renegadex.silverpine.customcraftingrecipes";
     public const string PluginName = "Custom Crafting Recipes";
-    public const string PluginVersion = "1.7.0";
+    public const string PluginVersion = "1.7.1";
 
     internal static ManualLogSource Log { get; private set; } = null!;
 
-    private ConfigEntry<KeyCode> reloadKey = null!;
+    private static ConfigEntry<KeyCode>? reloadKey;
 
     private void Awake()
     {
@@ -67,19 +67,24 @@ public sealed class Plugin : BaseUnityPlugin
                     $"{RecipeRegistry.Count} recipe(s).");
     }
 
-    private void Update()
+    // Silverpine can tear down the BepInEx host at the main menu. The player
+    // exists both there and in game, and Harmony survives host replacement.
+    [HarmonyPatch(typeof(Player), "Update")]
+    private static class ReloadPatch
     {
-        if (!Input.GetKeyDown(reloadKey.Value))
-            return;
-
-        try { RecipeRegistry.Reload(); }
-        catch (Exception exception)
+        private static void Postfix(Player __instance)
         {
-            Log.LogError("Recipe reload failed; retaining the previous registry: " + exception);
-            return;
+            if (reloadKey == null || reloadKey.Value == KeyCode.None || !ReferenceEquals(Player.Instance, __instance) ||
+                !Input.GetKeyDown(reloadKey.Value)) return;
+            try { RecipeRegistry.Reload(); }
+            catch (Exception exception)
+            {
+                Log.LogError("Recipe reload failed; retaining the previous registry: " + exception);
+                return;
+            }
+            Log.LogInfo("Custom-crafting recipes reloaded. Close and reopen " +
+                        "an active crafting menu to refresh its slots.");
         }
-        Log.LogInfo("Custom-crafting recipes reloaded. Close and reopen " +
-                    "an active crafting menu to refresh its slots.");
     }
 
 }
@@ -234,21 +239,24 @@ internal static class CookingFieldsPatch
     nameof(CookingCraftingUIData.GetResultData))]
 internal static class CookingResultPatch
 {
+    private static readonly FieldInfo Bench = AccessTools.Field(typeof(CraftingUIData), "workbench");
+
+    internal static bool NeedsFire(CraftingUIData data)
+    {
+        if (data is not CookingCraftingUIData) return false;
+        var bench = (Workbench?)Bench.GetValue(data);
+        return bench != null && bench.TryGetComponent<TileLight>(out var fire) && !fire.Lit;
+    }
+
     private static bool Prefix(
         CookingCraftingUIData __instance,
         List<Item> items,
         ref ResultData __result)
     {
-        Workbench? workbench = Traverse.Create(__instance)
-            .Field("workbench")
-            .GetValue<Workbench>();
-        TileLight? fire = workbench != null
-            ? workbench.GetComponent<TileLight>()
-            : null;
         __result = RecipeRegistry.GetCookingResult(
             items,
-            requiresFire: fire != null,
-            fireLit: fire == null || fire.Lit);
+            requiresFire: true,
+            fireLit: !NeedsFire(__instance));
         return false;
     }
 }
@@ -330,29 +338,19 @@ internal static class RecipeRegistry
   ]
 }";
 
-    private static readonly Dictionary<CraftingStation, HashSet<string>>
-        IngredientNames = Enum.GetValues(typeof(CraftingStation))
-            .Cast<CraftingStation>()
-            .ToDictionary(
-                station => station,
-                _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+    private static Dictionary<CraftingStation, StationRecipes> NewIndex() =>
+        Enum.GetValues(typeof(CraftingStation)).Cast<CraftingStation>()
+            .ToDictionary(station => station, _ => new StationRecipes());
     private static readonly HashSet<string> LoggedMissingResults =
         new(StringComparer.OrdinalIgnoreCase);
-    private static List<CompiledRecipe> recipes = new();
-    private static readonly Dictionary<string, CompiledRecipe> recipeIndex =
-        new(StringComparer.OrdinalIgnoreCase);
+    private static Dictionary<CraftingStation, StationRecipes> recipeIndex = NewIndex();
     private static string definitionDirectory = "";
 
-    internal static int Count => recipes.Count;
-    internal static bool HasStation(CraftingStation station) => IngredientNames[station].Count != 0;
+    internal static int Count { get; private set; }
+    internal static bool HasStation(CraftingStation station) => recipeIndex.TryGetValue(station, out var index) && index.Book.Count != 0;
     internal static List<CompiledRecipe> BrowseBenchRecipes(string search, CraftingStation station = CraftingStation.CustomCrafting)
     {
-        string query = search.Trim();
-        bool Has(string text) => text.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
-        return recipes.Where(r => r.Stations.Contains(station) &&
-                (Has(r.ResultName) || Has(r.Id) || r.RequiredItems.Keys.Any(Has)))
-            .OrderBy(r => r.ResultName, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(r => r.Id, StringComparer.OrdinalIgnoreCase).ToList();
+        return recipeIndex.TryGetValue(station, out var index) ? index.Search(search.Trim()) : new();
     }
     internal static int Revision { get; private set; }
     internal static int PackCount { get; private set; }
@@ -422,7 +420,8 @@ internal static class RecipeRegistry
                 RecipeDefinition? definition = pack.recipes[index];
                 if (definition == null || !definition.enabled)
                     continue;
-                if (!recipeIds.Add(definition.id?.Trim() ?? ""))
+                string recipeId = definition.id?.Trim() ?? "";
+                if (recipeIds.Contains(recipeId))
                 {
                     Warn(packId, $"contains duplicate recipe ID '{definition.id}'; the later recipe was skipped.");
                     continue;
@@ -433,32 +432,27 @@ internal static class RecipeRegistry
                         index,
                         stationSignatures,
                         out CompiledRecipe? recipe))
+                {
+                    recipeIds.Add(recipeId);
                     loaded.Add(recipe!);
+                }
             }
         }
 
-        recipes = loaded;
-        recipeIndex.Clear();
-        foreach (CompiledRecipe recipe in recipes)
+        var next = NewIndex();
+        foreach (CompiledRecipe recipe in loaded.OrderBy(r => r.ResultName, StringComparer.OrdinalIgnoreCase)
+                     .ThenBy(r => r.Id, StringComparer.OrdinalIgnoreCase))
             foreach (CraftingStation station in recipe.Stations)
-                recipeIndex[station + ":" + RecipeRules.Signature(recipe.RequiredItems)] = recipe;
+                next[station].Add(recipe);
+        recipeIndex = next;
+        Count = loaded.Count;
         Revision++;
         PackCount = paths.Length;
         EnabledPackCount = enabledPacks;
         LoggedMissingResults.Clear();
-        foreach (HashSet<string> names in IngredientNames.Values)
-            names.Clear();
-        foreach (CompiledRecipe recipe in recipes)
-        {
-            foreach (CraftingStation station in recipe.Stations)
-            {
-                foreach (string name in recipe.RequiredItems.Keys)
-                    IngredientNames[station].Add(name);
-            }
-        }
 
         Plugin.Log.LogInfo(
-            $"Loaded {recipes.Count} custom recipe(s) from {enabledPacks} " +
+            $"Loaded {Count} custom recipe(s) from {enabledPacks} " +
             $"enabled recipe pack(s); discovered {paths.Length} pack(s).");
     }
 
@@ -481,21 +475,33 @@ internal static class RecipeRegistry
         return documents;
     }
 
-    internal static void SavePack(RecipePackDocument document)
+    private static void UpgradeSchema(RecipePackDefinition pack)
     {
-        RecipePackDefinition pack = document.Pack;
+        if (pack.schemaVersion < 1 || pack.schemaVersion > 3)
+            throw new InvalidDataException($"Unsupported recipe schema version {pack.schemaVersion}.");
         pack.recipes ??= new List<RecipeDefinition>();
         if (pack.recipes.Any(r => r?.skillRequirements?.Count > 0)) pack.schemaVersion = Math.Max(3, pack.schemaVersion);
         else if (pack.recipes.Any(r => r != null && r.resultAmount != 1)) pack.schemaVersion = Math.Max(2, pack.schemaVersion);
+    }
+
+    internal static bool SavePack(RecipePackDocument document)
+    {
+        RecipePackDefinition pack = document.Pack;
+        UpgradeSchema(pack);
         pack.packId = pack.packId?.Trim() ?? "";
         string json = JsonConvert.SerializeObject(pack, Formatting.Indented) + Environment.NewLine;
         RecipePackStore.Save(definitionDirectory, document, json);
-        Reload();
+        try { Reload(); return true; }
+        catch (Exception exception)
+        {
+            Plugin.Log.LogError("Pack saved, but registry refresh failed: " + exception);
+            return false;
+        }
     }
 
     internal static RecipePackDefinition ReadPack(string path) => ParsePack(File.ReadAllText(path));
 
-    private static RecipePackDefinition ParsePack(string json)
+    internal static RecipePackDefinition ParsePack(string json)
     {
         RecipePackDefinition? pack =
             JsonConvert.DeserializeObject<RecipePackDefinition>(
@@ -536,23 +542,23 @@ internal static class RecipeRegistry
             File.Exists(legacyPath)
                 ? "Migrated.recipe.pack"
                 : "Starter.recipe.pack");
-        Directory.CreateDirectory(folder);
         string destination = Path.Combine(folder, "recipes.json");
         if (File.Exists(legacyPath))
         {
             LegacyRecipeFile? legacy =
                 JsonConvert.DeserializeObject<LegacyRecipeFile>(
                     File.ReadAllText(legacyPath),
-                    JsonSettings);
+                    JsonSettings) ?? throw new InvalidDataException("The legacy recipe file is empty.");
             RecipePackDefinition migrated = new()
             {
+                schemaVersion = legacy.schemaVersion,
                 packId = "migrated.recipes",
                 displayName = "Migrated Recipes",
                 enabled = true,
-                recipes = legacy?.recipes ?? new List<RecipeDefinition>()
+                recipes = legacy.recipes ?? new List<RecipeDefinition>()
             };
-            File.WriteAllText(
-                destination,
+            UpgradeSchema(migrated);
+            RecipePackStore.CreateInitial(definitionDirectory, folder,
                 JsonConvert.SerializeObject(migrated, Formatting.Indented) +
                 Environment.NewLine);
             Plugin.Log.LogInfo(
@@ -561,7 +567,7 @@ internal static class RecipeRegistry
         }
         else
         {
-            File.WriteAllText(destination, DefaultPackJson);
+            RecipePackStore.CreateInitial(definitionDirectory, folder, DefaultPackJson);
         }
     }
 
@@ -594,19 +600,17 @@ internal static class RecipeRegistry
 
     internal static ResultData GetCustomCraftingResult(List<Item>? items)
     {
-        List<Item> selected = NonNullItems(items);
-        if (selected.Count == 0)
+        var counts = CountItems(items);
+        if (counts.Count == 0)
             return ResultData.None;
         if (TryGetConfiguredResult(
                 CraftingStation.CustomCrafting,
-                selected,
+                counts,
                 out ResultData result))
             return result;
 
-        Dictionary<string, int> counts = CountItems(selected);
-        bool couldMatch = recipes.Any(recipe =>
-            recipe.Stations.Contains(CraftingStation.CustomCrafting) &&
-            recipe.CouldMatch(counts, selected.Count));
+        int total = counts.Values.Sum();
+        bool couldMatch = recipeIndex[CraftingStation.CustomCrafting].Book.Any(recipe => recipe.CouldMatch(counts, total));
         return new ResultData(
             couldMatch
                 ? "Add the remaining ingredients."
@@ -620,15 +624,7 @@ internal static class RecipeRegistry
         List<Item>? items,
         out ResultData result)
     {
-        List<Item> selected = NonNullItems(items);
-        if (selected.Count == 0)
-        {
-            result = ResultData.None;
-            return false;
-        }
-
-        Dictionary<string, int> selectedCounts = CountItems(selected);
-        return TryGetConfiguredResult(station, selectedCounts, out result);
+        return TryGetConfiguredResult(station, CountItems(items), out result);
     }
 
     internal static bool TryGetConfiguredResult(
@@ -649,10 +645,7 @@ internal static class RecipeRegistry
         IReadOnlyDictionary<string, int> selectedCounts, out CompiledRecipe? recipe)
     {
         recipe = null;
-        if (selectedCounts.Count == 0 || selectedCounts.Count > CraftingStation.CustomCrafting.Capacity() ||
-            selectedCounts.Any(p => string.IsNullOrWhiteSpace(p.Key) || p.Value < 1 || p.Value > RecipeRules.MaxQuantity))
-            return false;
-        return recipeIndex.TryGetValue(station + ":" + RecipeRules.Signature(selectedCounts), out recipe);
+        return recipeIndex.TryGetValue(station, out var index) && index.TryFind(selectedCounts, out recipe);
     }
 
     internal static ResultData GetCookingResult(
@@ -660,20 +653,28 @@ internal static class RecipeRegistry
         bool requiresFire,
         bool fireLit)
     {
-        List<Item> selected = NonNullItems(items);
-        if (selected.Count == 0)
+        Item? first = null;
+        int selected = 0;
+        if (items != null)
+            foreach (Item item in items)
+            {
+                if (item == null) continue;
+                first ??= item;
+                selected++;
+            }
+        if (first == null)
             return ResultData.None;
         if (requiresFire && !fireLit)
             return new ResultData("No fire.", null, 0);
         if (TryGetConfiguredResult(
                 CraftingStation.Cooking,
-                selected,
+                items,
                 out ResultData configured))
             return configured;
-        if (selected.Count == 1)
+        if (selected == 1)
         {
             ItemComponent_Cookable? cookable =
-                selected[0].GetItemComponent<ItemComponent_Cookable>();
+                first.GetItemComponent<ItemComponent_Cookable>();
             if (cookable != null)
             {
                 try
@@ -696,7 +697,7 @@ internal static class RecipeRegistry
         CraftingStation station,
         string? itemName) =>
         !string.IsNullOrWhiteSpace(itemName) &&
-        IngredientNames[station].Contains(itemName);
+        recipeIndex.TryGetValue(station, out var index) && index.Ingredients.Contains(itemName);
 
     internal static bool IsSafeForNativeAlchemy(List<Item>? items)
     {
@@ -720,9 +721,9 @@ internal static class RecipeRegistry
     }
 
     private static bool IsIngredient(CraftingStation station, Item? item) =>
-        item != null && IngredientNames[station].Contains(item.name);
+        item != null && IsIngredientName(station, item.name);
 
-    private static ResultData BuildResult(CompiledRecipe recipe) =>
+    internal static ResultData BuildResult(CompiledRecipe recipe) =>
         RecipeResultFactory.Build(recipe, ItemLibrary.Items,
             name => ItemLibrary.GetItemByName(name, logInvalid: false),
             Player.Instance != null ? Player.Instance.worldInventory.inventory : null,
@@ -768,15 +769,16 @@ internal static class RecipeRegistry
         return true;
     }
 
-    private static List<Item> NonNullItems(List<Item>? items) =>
-        items?.Where(item => item != null).ToList() ?? new List<Item>();
-
-    private static Dictionary<string, int> CountItems(IEnumerable<Item> items)
+    internal static Dictionary<string, int> CountItems(IReadOnlyList<Item>? items)
     {
         Dictionary<string, int> counts =
             new(StringComparer.OrdinalIgnoreCase);
-        foreach (Item item in items)
+        if (items == null) return counts;
+        for (int i = 0; i < items.Count; i++)
         {
+            Item item = items[i];
+            if (item == null) continue;
+            if (string.IsNullOrWhiteSpace(item.name)) { counts.Clear(); break; }
             counts.TryGetValue(item.name, out int existing);
             counts[item.name] = existing + 1;
         }
@@ -803,7 +805,7 @@ internal sealed class CompiledRecipe
         RequiredItems = requiredItems;
         Stations = stations;
         ResultName = resultName;
-        AccessResultName = resultName.Substring(resultName.IndexOf('|') + 1);
+        AccessResultName = resultName.Substring(resultName.IndexOf('|') + 1).Trim();
         Skills = skillRequirements?.Select(s => (s.skill.Trim(), s.minLevel)).ToArray() ?? Array.Empty<(string,int)>();
         ResultAmount = resultAmount;
         WorkMinutes = workMinutes;
@@ -824,14 +826,14 @@ internal sealed class CompiledRecipe
 
     internal bool Matches(
         IReadOnlyDictionary<string, int> selected,
-        int selectedCount)
+        int selectedCount) => selectedCount == IngredientCount && MatchesCounts(selected);
+
+    internal bool MatchesCounts(IReadOnlyDictionary<string, int> selected)
     {
-        if (selectedCount != IngredientCount ||
-            selected.Count != RequiredItems.Count)
-            return false;
-        return RequiredItems.All(pair =>
-            selected.TryGetValue(pair.Key, out int count) &&
-            count == pair.Value);
+        if (selected.Count != RequiredItems.Count) return false;
+        foreach (var pair in RequiredItems)
+            if (!selected.TryGetValue(pair.Key, out int count) || count != pair.Value) return false;
+        return true;
     }
 
     internal bool CouldMatch(
@@ -850,7 +852,7 @@ internal sealed class CompiledRecipe
 internal sealed class RecipePackDefinition
 {
     public int schemaVersion = 1;
-    public string packId = "my.recipe.pack";
+    public string packId = "";
     public string displayName = "My Recipe Pack";
     public bool enabled = true;
     public List<RecipeDefinition> recipes = new();

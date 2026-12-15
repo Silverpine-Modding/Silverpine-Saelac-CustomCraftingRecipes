@@ -16,7 +16,7 @@ internal static class MetalworkingBenchPatch
 
     private static void Prefix(GameObject __0)
     {
-        if (!RecipeRegistry.HasStation(CraftingStation.Blacksmithing) || !__0.TryGetComponent<Workbench>(out _) ||
+        if (__0 == null || !RecipeRegistry.HasStation(CraftingStation.Blacksmithing) || !__0.TryGetComponent<Workbench>(out _) ||
             !IsMetalworkingBench(SerializationManager.GetPrefabName(__0)) || __0.TryGetComponent<SmithingInteraction>(out _)) return;
         __0.AddComponent<SmithingInteraction>();
     }

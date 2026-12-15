@@ -113,6 +113,13 @@ internal static class RecipePackStore
         }
     }
 
+    internal static void CreateInitial(string root, string folder, string text)
+    {
+        CheckLocation(root, folder);
+        Directory.CreateDirectory(folder);
+        WriteAtomic(Path.Combine(folder, "recipes.json"), text, null);
+    }
+
     internal static void WriteAtomic(string path, string text, string? expectedText)
     {
         CheckFile(path);
